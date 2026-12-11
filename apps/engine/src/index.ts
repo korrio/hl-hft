@@ -22,6 +22,12 @@ const bridge = new ControlBridge(CONTROL_WS_URL, {
       case "reset_paper":
         engine.resetPaper();
         break;
+      case "ping_deadman":
+        void engine.pingDeadMan();
+        break;
+      case "cancel_all_exchange":
+        void engine.cancelAllExchange();
+        break;
     }
   },
 });

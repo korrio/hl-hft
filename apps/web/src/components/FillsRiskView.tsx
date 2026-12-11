@@ -1,12 +1,17 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useLiveQuery } from "@tanstack/react-db";
+import { api } from "../lib/api";
 import {
   fillsCollection,
   positionsCollection,
   riskEventsCollection,
 } from "../lib/collections";
+import { useTelemetry } from "../lib/telemetry-ws";
 
 export function FillsRiskView() {
+  const { telemetry } = useTelemetry();
+  const [liveBusy, setLiveBusy] = useState(false);
+
   const { data: fills } = useLiveQuery({
     query: (q) => q.from({ f: fillsCollection }),
   });
@@ -43,8 +48,100 @@ export function FillsRiskView() {
     [events],
   );
 
+  const live = telemetry?.live;
+
+  async function onPingDeadMan() {
+    setLiveBusy(true);
+    try {
+      await api.api.live["deadman-ping"].post();
+    } finally {
+      setLiveBusy(false);
+    }
+  }
+
+  async function onCancelAllExchange() {
+    if (!window.confirm("ส่งคำสั่ง cancelAll ไปยัง Hyperliquid Exchange ทันที?")) return;
+    setLiveBusy(true);
+    try {
+      await api.api.live["cancel-all"].post();
+    } finally {
+      setLiveBusy(false);
+    }
+  }
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <section className="card">
+        <div className="card-head">
+          <span className="card-title">Phase 2: Live Hyperliquid Execution Adapter & Dead-Man's Switch</span>
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <span className={`pill ${live?.armed ? "red" : "cyan"}`}>
+              {live?.armed ? "ARMED (LIVE ORDERS)" : "DISARMED (PAPER SAFE)"}
+            </span>
+            <button
+              className="btn"
+              disabled={liveBusy || !live?.armed}
+              onClick={onPingDeadMan}
+              title={live?.armed ? "ส่ง scheduleCancel heartbeat ทันที" : "ตั้งค่า HL_EXECUTION_MODE=live + API Wallet ใน .env เพื่อใช้งาน"}
+            >
+              Ping Dead-Man's Switch
+            </button>
+            <button
+              className="btn"
+              disabled={liveBusy || !live?.armed}
+              onClick={onCancelAllExchange}
+              title={live?.armed ? "ยกเลิกออเดอร์ค้างทั้งหมดบน Hyperliquid" : "ต้อง arm Live Adapter ก่อน"}
+            >
+              Cancel All Exchange
+            </button>
+          </div>
+        </div>
+        <div className="card-body">
+          <div className="kpi-row">
+            <div className="kpi-card">
+              <div className="label">Network / Transport</div>
+              <div className="val" style={{ fontSize: 15 }}>
+                {(live?.network ?? "mainnet").toUpperCase()} · {(live?.transport ?? "ws").toUpperCase()}
+              </div>
+              <div className="sub">
+                WS Post: {live?.wsPostConnected ? "ON" : "STANDBY"} · Assets: {live?.assetCatalogSize ?? 0}
+              </div>
+            </div>
+            <div className="kpi-card">
+              <div className="label">API Wallet (Trade-Only)</div>
+              <div className="val" style={{ fontSize: 14 }}>
+                {live?.agentAddress ? `${live.agentAddress.slice(0, 8)}…${live.agentAddress.slice(-4)}` : "Not Configured"}
+              </div>
+              <div className="sub">
+                Account: {live?.accountAddress ? `${live.accountAddress.slice(0, 8)}…${live.accountAddress.slice(-4)}` : "Paper Mode"}
+              </div>
+            </div>
+            <div className="kpi-card">
+              <div className="label">Dead-Man's Switch (scheduleCancel)</div>
+              <div className={`val ${live?.deadManActive ? "pos" : ""}`} style={{ fontSize: 15 }}>
+                {live?.deadManActive ? "HEARTBEAT ACTIVE" : "INACTIVE"}
+              </div>
+              <div className="sub">
+                {live?.deadManLastError
+                  ? `Err: ${live.deadManLastError.slice(0, 42)}`
+                  : live?.deadManLastAckTs
+                    ? `Last Ack: ${new Date(live.deadManLastAckTs).toLocaleTimeString()}`
+                    : "Auto-cancels open orders if bot drops"}
+              </div>
+            </div>
+            <div className="kpi-card">
+              <div className="label">Exchange OMS / Nonce</div>
+              <div className="val" style={{ fontSize: 15 }}>
+                {live?.openExchangeOrders ?? 0} Open Orders
+              </div>
+              <div className="sub">
+                Nonce: {live?.lastNonce || "—"} · Last RTT: {live?.lastActionLatencyMs != null ? `${live.lastActionLatencyMs}ms` : "—"}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section className="card">
         <div className="card-head">
           <span className="card-title">Live Execution Tape & Post-Fill Markout</span>

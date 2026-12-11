@@ -46,9 +46,16 @@ export function HeaderBar() {
       <div className="brand">
         <span className={`brand-dot ${wsConnected && telemetry ? "" : "offline"}`} />
         <span className="brand-title">HL-HFT MISSION CONTROL</span>
-        <span className={`pill ${telemetry?.mode === "live" ? "red" : "cyan"}`}>
-          {(telemetry?.mode ?? "paper").toUpperCase()}
+        <span className={`pill ${telemetry?.live?.armed ? "red" : "cyan"}`}>
+          {telemetry?.live?.armed
+            ? `LIVE ${telemetry.live.network.toUpperCase()} · ${telemetry.live.transport.toUpperCase()}`
+            : `PAPER (${(telemetry?.live?.network ?? "mainnet").toUpperCase()})`}
         </span>
+        {telemetry?.live?.deadManActive && (
+          <span className="pill green" title="Hyperliquid scheduleCancel Dead-Man's Switch active">
+            DMS ON
+          </span>
+        )}
         <span className={`pill ${telemetry?.feeds.binanceConnected ? "green" : "amber"}`}>
           BN {telemetry?.feeds.binanceTicksPerSec ?? 0}/s
         </span>

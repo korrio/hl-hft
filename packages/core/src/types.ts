@@ -286,6 +286,24 @@ export interface LatencyStats {
   samples: number;
 }
 
+export interface LiveAdapterStatus {
+  armed: boolean;
+  network: "mainnet" | "testnet";
+  transport: "ws" | "http";
+  wsPostConnected: boolean;
+  userStreamConnected: boolean;
+  accountAddress: string | null;
+  agentAddress: string | null;
+  lastNonce: number;
+  openExchangeOrders: number;
+  deadManActive: boolean;
+  deadManNextCancelTs: number | null;
+  deadManLastAckTs: number | null;
+  deadManLastError: string | null;
+  lastActionLatencyMs: number | null;
+  assetCatalogSize: number;
+}
+
 export interface EngineTelemetry {
   ts: number;
   mode: ExecutionMode;
@@ -318,6 +336,7 @@ export interface EngineTelemetry {
     openOrders: number;
     rateLimitRemaining: number;
   };
+  live: LiveAdapterStatus;
   leadLag: LeadLagSymbolView[];
   basis: FundingSnapshot[];
 }
@@ -334,7 +353,9 @@ export type ApiToEngineMessage =
   | { type: "sync_config"; data: RuntimeConfig }
   | { type: "kill_switch"; active: boolean; reason: string }
   | { type: "toggle_recorder"; active: boolean }
-  | { type: "reset_paper" };
+  | { type: "reset_paper" }
+  | { type: "ping_deadman" }
+  | { type: "cancel_all_exchange" };
 
 export interface ReplayLatencyResult {
   latencyMs: number;

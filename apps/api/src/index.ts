@@ -339,6 +339,17 @@ export const app = new Elysia()
     return { ok: true, txid };
   })
 
+  // Phase 2 Live Execution & Dead-Man's Switch Controls
+  .post("/api/live/deadman-ping", () => {
+    sendToEngine({ type: "ping_deadman" });
+    return { ok: true };
+  })
+
+  .post("/api/live/cancel-all", () => {
+    sendToEngine({ type: "cancel_all_exchange" });
+    return { ok: true };
+  })
+
   // Recordings & Multi-Latency Replay Lab API
   .get("/api/recordings", () => {
     try {

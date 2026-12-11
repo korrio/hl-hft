@@ -143,7 +143,7 @@ bun run replay -- --latency 0,40,80,150,250
 - [x] EWMA-Basis Lead-Lag (Taker IOC & Maker ALO) + Post-Fill Markout (`+1s/+5s/+30s`)
 - [x] Hyperliquid Perp-Spot Basis & Hourly Funding Carry + Delta-Neutral Guard
 - [x] Raw Tick NDJSON Recorder & Multi-Latency Deterministic Replay
-- [ ] Phase 2: Complete EIP-712/msgpack API Wallet signing, `batchModify`, and live `scheduleCancel` Dead-Man's Switch in [`hl-live.ts`](apps/engine/src/adapters/hl-live.ts) on Hyperliquid Testnet
+- [x] Phase 2: EIP-712/msgpack API Wallet signing (`hl-signer.ts`), WebSocket `post` + HTTP fallback, atomic multi-leg batch orders, `batchModify`, `cancelByCloid`, private `orderUpdates`/`userFills` WS OMS, and live `scheduleCancel` Dead-Man's Switch in [`hl-live.ts`](apps/engine/src/adapters/hl-live.ts) (verified against Hyperliquid Testnet)
 - [ ] Phase 3: Deploy Hot Path near Tokyo validators and optionally port `apps/engine` to Rust while keeping the Elysia/ElectricSQL/React Control Plane unchanged
 
 ---

@@ -60,7 +60,32 @@ export class HftEngine {
     });
 
     const hlNet = process.env.HL_NETWORK === "testnet" ? "testnet" : "mainnet";
-    this.liveAdapter = new HyperliquidLiveAdapter(hlNet, process.env.HL_API_WALLET_KEY);
+    const execMode = process.env.HL_EXECUTION_MODE === "live" ? "live" : "paper";
+    const transport = process.env.HL_TRANSPORT === "http" ? "http" : "ws";
+
+    this.liveAdapter = new HyperliquidLiveAdapter(
+      {
+        network: hlNet,
+        executionMode: execMode,
+        transport,
+        accountAddress: process.env.HL_ACCOUNT_ADDRESS,
+        apiWalletKey: process.env.HL_API_WALLET_KEY,
+        deadManWindowMs: Number(process.env.HL_DEADMAN_MS || 15_000),
+        allowMainnetLive: process.env.HL_ALLOW_MAINNET_LIVE === "YES",
+      },
+      {
+        onLiveFill: (fill) => {
+          this.execLatency.push(fill.latencyMs);
+          this.emit({ type: "fill", data: fill });
+        },
+        onRiskEvent: (severity, code, message, meta) => {
+          this.emitRisk(severity, "hl-live", code, message, meta ?? {}, severity === "critical");
+        },
+        onActionLatency: (ms) => {
+          this.execLatency.push(ms);
+        },
+      },
+    );
 
     this.bnFeed = new BinanceFuturesFeed({
       onBbo: (tick) => this.handleBbo(tick),
@@ -99,9 +124,7 @@ export class HftEngine {
     }
     this.bnFeed.start();
     this.hlFeed.start();
-    if (this.liveAdapter.armed) {
-      this.liveAdapter.startDeadManSwitch();
-    }
+    void this.liveAdapter.start();
 
     this.tickRateTimer = setInterval(() => {
       this.bnTicksPerSec = this.bnTickWindow;
@@ -129,7 +152,7 @@ export class HftEngine {
     this.recorder.stop();
     this.bnFeed.stop();
     this.hlFeed.stop();
-    this.liveAdapter.stopDeadManSwitch();
+    this.liveAdapter.stop();
     if (this.tickRateTimer) clearInterval(this.tickRateTimer);
     if (this.telemetryTimer) clearInterval(this.telemetryTimer);
     if (this.flushTimer) clearInterval(this.flushTimer);
@@ -147,15 +170,40 @@ export class HftEngine {
   engageKillSwitch(reason: string) {
     this.config.killSwitch = true;
     const cancelled = this.broker.cancelAll();
+    if (this.liveAdapter.armed) {
+      void this.liveAdapter.cancelAllExchangeOrders();
+    }
     this.emitRisk(
       "critical",
       "risk:kill_switch",
       "KILL_SWITCH_ENGAGED",
-      `Kill switch ENGAGED (${reason}). Cancelled ${cancelled} pending orders.`,
-      { cancelled },
+      `Kill switch ENGAGED (${reason}). Cancelled ${cancelled} sim orders${this.liveAdapter.armed ? " + sent exchange cancelAll" : ""}.`,
+      { cancelled, liveArmed: this.liveAdapter.armed },
       true,
     );
     this.emit({ type: "telemetry", data: this.getTelemetry() });
+  }
+
+  async pingDeadMan() {
+    const res = await this.liveAdapter.pingDeadManNow();
+    this.emitRisk(
+      res.ok ? "info" : "warn",
+      "hl-live:deadman",
+      res.ok ? "DEADMAN_ACK" : "DEADMAN_ERR",
+      res.ok
+        ? `Dead-Man's Switch extended until ${new Date(res.nextCancelTs!).toLocaleTimeString()}`
+        : `Dead-Man's Switch ping failed: ${res.error}`,
+      {},
+      true,
+    );
+    this.emit({ type: "telemetry", data: this.getTelemetry() });
+    return res;
+  }
+
+  async cancelAllExchange() {
+    const res = await this.liveAdapter.cancelAllExchangeOrders();
+    this.emit({ type: "telemetry", data: this.getTelemetry() });
+    return res;
   }
 
   resetKillSwitch(reason: string) {
@@ -209,9 +257,10 @@ export class HftEngine {
       totals: {
         ...totals,
         fillCount: this.broker.fills.length,
-        openOrders: this.broker.openOrderCount,
+        openOrders: this.broker.openOrderCount + this.liveAdapter.getStatus().openExchangeOrders,
         rateLimitRemaining: this.risk.rateLimiter.remaining(now),
       },
+      live: this.liveAdapter.getStatus(),
       leadLag: this.leadLag.getViews(this.config.leadLag.symbols, this.broker.positions, now),
       basis: this.basis.getSnapshots(
         this.config.globalRisk.takerFeeBps,
@@ -267,42 +316,60 @@ export class HftEngine {
 
     this.emit({ type: "funding_snapshots", data: [snapshot] });
 
+    if (orders.length > 0) {
+      this.submitOrdersWithRisk(orders, ctx.ts);
+    }
+  }
+
+  private submitOrdersWithRisk(
+    orders: Array<Parameters<RiskGuard["evaluateOrder"]>[0]>,
+    now: number,
+  ) {
+    const approved: Array<Parameters<RiskGuard["evaluateOrder"]>[0]> = [];
     for (const order of orders) {
-      this.submitWithRisk(order, ctx.ts);
+      const book = this.lastBboByVenueSymbol.get(`${order.venue}:${order.symbol}`);
+      const midPx = book?.mid ?? order.limitPx;
+      const feedAgeMs = book ? Math.max(0, now - book.recvTs) : 0;
+
+      const decision = this.risk.evaluateOrder(order, {
+        config: this.config,
+        positions: this.broker.positions,
+        midPx,
+        feedAgeMs,
+        netPnlUsd: this.broker.getNetPnlUsd(),
+        now,
+      });
+
+      if (!decision.ok) {
+        if (decision.triggerKillSwitch) {
+          this.engageKillSwitch(decision.reason || "Risk breach");
+          return;
+        }
+        if (decision.code && decision.code !== "STRATEGY_DISABLED") {
+          this.emitRisk("warn", `risk:${order.strategy}`, decision.code, decision.reason || "Order rejected", {
+            symbol: order.symbol,
+            side: order.side,
+          });
+        }
+        continue;
+      }
+      approved.push(order);
+    }
+
+    if (approved.length === 0) return;
+
+    if (this.config.mode === "live" && this.liveAdapter.armed) {
+      // Atomic multi-leg batch submission for live execution
+      void this.liveAdapter.submitBatchOrders(approved);
+    } else {
+      for (const order of approved) {
+        this.broker.submitOrder(order, this.config.globalRisk.simulatedLatencyMs);
+      }
     }
   }
 
   private submitWithRisk(order: Parameters<RiskGuard["evaluateOrder"]>[0], now: number) {
-    const book = this.lastBboByVenueSymbol.get(`${order.venue}:${order.symbol}`);
-    const midPx = book?.mid ?? order.limitPx;
-    const feedAgeMs = book ? Math.max(0, now - book.recvTs) : 0;
-
-    const decision = this.risk.evaluateOrder(order, {
-      config: this.config,
-      positions: this.broker.positions,
-      midPx,
-      feedAgeMs,
-      netPnlUsd: this.broker.getNetPnlUsd(),
-      now,
-    });
-
-    if (!decision.ok) {
-      if (decision.triggerKillSwitch) {
-        this.engageKillSwitch(decision.reason || "Risk breach");
-      } else if (decision.code && decision.code !== "STRATEGY_DISABLED") {
-        this.emitRisk("warn", `risk:${order.strategy}`, decision.code, decision.reason || "Order rejected", {
-          symbol: order.symbol,
-          side: order.side,
-        });
-      }
-      return;
-    }
-
-    if (this.config.mode === "live" && this.liveAdapter.armed) {
-      void this.liveAdapter.submitOrder(order);
-    } else {
-      this.broker.submitOrder(order, this.config.globalRisk.simulatedLatencyMs);
-    }
+    this.submitOrdersWithRisk([order], now);
   }
 
   private emitRisk(
