@@ -1,0 +1,328 @@
+import {
+  BasisCarryStrategy,
+  DEFAULT_RUNTIME_CONFIG,
+  LeadLagStrategy,
+  RiskGuard,
+  RollingQuantiles,
+  SimBroker,
+  createRiskEvent,
+  type BboTick,
+  type EngineTelemetry,
+  type EngineToApiMessage,
+  type FundingCtx,
+  type RuntimeConfig,
+} from "@hl-hft/core";
+import { BinanceFuturesFeed } from "./feeds/binance";
+import { HyperliquidFeed } from "./feeds/hyperliquid";
+import { TickRecorder } from "./recorder";
+import { HyperliquidLiveAdapter } from "./adapters/hl-live";
+
+export class HftEngine {
+  private config: RuntimeConfig = structuredClone(DEFAULT_RUNTIME_CONFIG);
+  private readonly leadLag = new LeadLagStrategy();
+  private readonly basis = new BasisCarryStrategy();
+  private readonly risk = new RiskGuard(DEFAULT_RUNTIME_CONFIG.globalRisk.rateLimitPerSec);
+  private readonly broker: SimBroker;
+  private readonly recorder = new TickRecorder();
+  private readonly liveAdapter: HyperliquidLiveAdapter;
+  private readonly bnFeed: BinanceFuturesFeed;
+  private readonly hlFeed: HyperliquidFeed;
+
+  private readonly bnLatency = new RollingQuantiles(256);
+  private readonly hlLatency = new RollingQuantiles(256);
+  private readonly execLatency = new RollingQuantiles(256);
+
+  private readonly lastBboByVenueSymbol = new Map<string, BboTick>();
+  private readonly startedAt = Date.now();
+  private bnConnected = false;
+  private hlConnected = false;
+  private bnTickWindow = 0;
+  private hlTickWindow = 0;
+  private bnTicksPerSec = 0;
+  private hlTicksPerSec = 0;
+  private positionsDirty = false;
+  private lastRiskEmitByCode = new Map<string, number>();
+
+  private tickRateTimer: ReturnType<typeof setInterval> | null = null;
+  private telemetryTimer: ReturnType<typeof setInterval> | null = null;
+  private flushTimer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(private readonly emit: (msg: EngineToApiMessage) => void) {
+    this.broker = new SimBroker({
+      onFill: (fill) => {
+        this.execLatency.push(fill.latencyMs);
+        this.positionsDirty = true;
+        this.emit({ type: "fill", data: fill });
+      },
+      onMarkout: (update) => {
+        this.emit({ type: "markout", data: update });
+      },
+    });
+
+    const hlNet = process.env.HL_NETWORK === "testnet" ? "testnet" : "mainnet";
+    this.liveAdapter = new HyperliquidLiveAdapter(hlNet, process.env.HL_API_WALLET_KEY);
+
+    this.bnFeed = new BinanceFuturesFeed({
+      onBbo: (tick) => this.handleBbo(tick),
+      onStatus: (connected) => {
+        this.bnConnected = connected;
+        this.emitRisk(
+          connected ? "info" : "warn",
+          "feed:binance",
+          connected ? "FEED_CONNECTED" : "FEED_DISCONNECTED",
+          connected ? "Binance Futures bookTicker connected" : "Binance Futures WS disconnected",
+        );
+      },
+    });
+
+    this.hlFeed = new HyperliquidFeed(
+      {
+        onBbo: (tick) => this.handleBbo(tick),
+        onFunding: (ctx) => this.handleFunding(ctx),
+        onStatus: (connected) => {
+          this.hlConnected = connected;
+          this.emitRisk(
+            connected ? "info" : "warn",
+            "feed:hyperliquid",
+            connected ? "FEED_CONNECTED" : "FEED_DISCONNECTED",
+            connected ? `Hyperliquid ${hlNet} BBO connected` : "Hyperliquid WS disconnected",
+          );
+        },
+      },
+      hlNet,
+    );
+  }
+
+  start() {
+    if (process.env.RECORD_TICKS === "true") {
+      this.recorder.start();
+    }
+    this.bnFeed.start();
+    this.hlFeed.start();
+    if (this.liveAdapter.armed) {
+      this.liveAdapter.startDeadManSwitch();
+    }
+
+    this.tickRateTimer = setInterval(() => {
+      this.bnTicksPerSec = this.bnTickWindow;
+      this.hlTicksPerSec = this.hlTickWindow;
+      this.bnTickWindow = 0;
+      this.hlTickWindow = 0;
+    }, 1000);
+
+    // Flush simulated latency queue smoothly even if book is quiet
+    this.flushTimer = setInterval(() => {
+      this.broker.flush(Date.now(), this.config.globalRisk);
+      if (this.positionsDirty) {
+        this.positionsDirty = false;
+        this.emit({ type: "positions", data: Array.from(this.broker.positions.values()) });
+      }
+    }, 100);
+
+    // Emit 4Hz non-blocking telemetry snapshot to Control Plane
+    this.telemetryTimer = setInterval(() => {
+      this.emit({ type: "telemetry", data: this.getTelemetry() });
+    }, 250);
+  }
+
+  stop() {
+    this.recorder.stop();
+    this.bnFeed.stop();
+    this.hlFeed.stop();
+    this.liveAdapter.stopDeadManSwitch();
+    if (this.tickRateTimer) clearInterval(this.tickRateTimer);
+    if (this.telemetryTimer) clearInterval(this.telemetryTimer);
+    if (this.flushTimer) clearInterval(this.flushTimer);
+  }
+
+  applyConfig(next: RuntimeConfig) {
+    const wasKill = this.config.killSwitch;
+    this.config = next;
+    this.risk.rateLimiter.setRate(next.globalRisk.rateLimitPerSec);
+    if (!wasKill && next.killSwitch) {
+      this.engageKillSwitch("Triggered via Control Plane config sync");
+    }
+  }
+
+  engageKillSwitch(reason: string) {
+    this.config.killSwitch = true;
+    const cancelled = this.broker.cancelAll();
+    this.emitRisk(
+      "critical",
+      "risk:kill_switch",
+      "KILL_SWITCH_ENGAGED",
+      `Kill switch ENGAGED (${reason}). Cancelled ${cancelled} pending orders.`,
+      { cancelled },
+      true,
+    );
+    this.emit({ type: "telemetry", data: this.getTelemetry() });
+  }
+
+  resetKillSwitch(reason: string) {
+    this.config.killSwitch = false;
+    this.emitRisk("info", "risk:kill_switch", "KILL_SWITCH_CLEARED", `Kill switch cleared (${reason})`, {}, true);
+    this.emit({ type: "telemetry", data: this.getTelemetry() });
+  }
+
+  toggleRecorder(active: boolean) {
+    if (active) {
+      const path = this.recorder.start();
+      this.emitRisk("info", "recorder", "RECORDER_STARTED", `Recording ticks to ${path.split("/").pop()}`, {}, true);
+    } else {
+      this.recorder.stop();
+      this.emitRisk("info", "recorder", "RECORDER_STOPPED", "Tick recording stopped", {}, true);
+    }
+    this.emit({ type: "telemetry", data: this.getTelemetry() });
+  }
+
+  resetPaper() {
+    this.broker.reset();
+    this.leadLag.reset();
+    this.basis.reset();
+    this.risk.reset();
+    this.execLatency.reset();
+    this.emit({ type: "positions", data: [] });
+    this.emitRisk("info", "engine", "PAPER_RESET", "Paper broker positions, fills, and EWMA reset", {}, true);
+    this.emit({ type: "telemetry", data: this.getTelemetry() });
+  }
+
+  getTelemetry(): EngineTelemetry {
+    const now = Date.now();
+    const totals = this.broker.getTotals();
+    return {
+      ts: now,
+      mode: this.config.mode,
+      killSwitch: this.config.killSwitch,
+      uptimeSec: Math.floor((now - this.startedAt) / 1000),
+      feeds: {
+        binanceConnected: this.bnConnected,
+        hlConnected: this.hlConnected,
+        binanceTicksPerSec: this.bnTicksPerSec,
+        hlTicksPerSec: this.hlTicksPerSec,
+      },
+      recorder: this.recorder.status(),
+      latency: {
+        binanceFeedMs: this.bnLatency.stats(),
+        hlFeedMs: this.hlLatency.stats(),
+        orderExecMs: this.execLatency.stats(),
+      },
+      totals: {
+        ...totals,
+        fillCount: this.broker.fills.length,
+        openOrders: this.broker.openOrderCount,
+        rateLimitRemaining: this.risk.rateLimiter.remaining(now),
+      },
+      leadLag: this.leadLag.getViews(this.config.leadLag.symbols, this.broker.positions, now),
+      basis: this.basis.getSnapshots(
+        this.config.globalRisk.takerFeeBps,
+        this.config.globalRisk.spotTakerFeeBps,
+        this.config.basisCarry,
+      ),
+    };
+  }
+
+  private handleBbo(tick: BboTick) {
+    this.recorder.record({ kind: "bbo", data: tick });
+    this.lastBboByVenueSymbol.set(`${tick.venue}:${tick.symbol}`, tick);
+
+    const feedLag = Math.max(0, tick.recvTs - tick.exchangeTs);
+    if (tick.venue === "binance_futures") {
+      this.bnTickWindow += 1;
+      if (feedLag < 10_000) this.bnLatency.push(feedLag);
+    } else {
+      this.hlTickWindow += 1;
+      if (feedLag < 10_000) this.hlLatency.push(feedLag);
+    }
+
+    this.broker.onBookUpdate(tick, this.config.globalRisk);
+    this.basis.onBbo(tick);
+
+    const pos = this.broker.positions.get(`lead_lag:${tick.symbol}:perp`);
+    const orders = this.leadLag.onTick(
+      tick,
+      this.config.leadLag,
+      this.config.globalRisk.takerFeeBps,
+      this.config.globalRisk.makerFeeBps,
+      pos,
+      !this.config.killSwitch && this.config.leadLagEnabled,
+    );
+
+    for (const order of orders) {
+      this.submitWithRisk(order, tick.recvTs);
+    }
+  }
+
+  private handleFunding(ctx: FundingCtx) {
+    this.recorder.record({ kind: "funding", data: ctx });
+    this.broker.onFundingUpdate(ctx);
+
+    const { snapshot, orders } = this.basis.onFunding(
+      ctx,
+      this.config.basisCarry,
+      this.config.globalRisk.takerFeeBps,
+      this.config.globalRisk.spotTakerFeeBps,
+      this.broker.positions,
+      !this.config.killSwitch && this.config.basisCarryEnabled,
+    );
+
+    this.emit({ type: "funding_snapshots", data: [snapshot] });
+
+    for (const order of orders) {
+      this.submitWithRisk(order, ctx.ts);
+    }
+  }
+
+  private submitWithRisk(order: Parameters<RiskGuard["evaluateOrder"]>[0], now: number) {
+    const book = this.lastBboByVenueSymbol.get(`${order.venue}:${order.symbol}`);
+    const midPx = book?.mid ?? order.limitPx;
+    const feedAgeMs = book ? Math.max(0, now - book.recvTs) : 0;
+
+    const decision = this.risk.evaluateOrder(order, {
+      config: this.config,
+      positions: this.broker.positions,
+      midPx,
+      feedAgeMs,
+      netPnlUsd: this.broker.getNetPnlUsd(),
+      now,
+    });
+
+    if (!decision.ok) {
+      if (decision.triggerKillSwitch) {
+        this.engageKillSwitch(decision.reason || "Risk breach");
+      } else if (decision.code && decision.code !== "STRATEGY_DISABLED") {
+        this.emitRisk("warn", `risk:${order.strategy}`, decision.code, decision.reason || "Order rejected", {
+          symbol: order.symbol,
+          side: order.side,
+        });
+      }
+      return;
+    }
+
+    if (this.config.mode === "live" && this.liveAdapter.armed) {
+      void this.liveAdapter.submitOrder(order);
+    } else {
+      this.broker.submitOrder(order, this.config.globalRisk.simulatedLatencyMs);
+    }
+  }
+
+  private emitRisk(
+    severity: "info" | "warn" | "critical",
+    source: string,
+    code: string,
+    message: string,
+    meta: Record<string, unknown> = {},
+    force = false,
+  ) {
+    // Throttle repetitive risk warnings (max 1 per code every 10s unless forced)
+    const now = Date.now();
+    const key = `${source}:${code}`;
+    const prev = this.lastRiskEmitByCode.get(key) ?? 0;
+    if (!force && now - prev < 10_000) return;
+    this.lastRiskEmitByCode.set(key, now);
+
+    this.emit({
+      type: "risk_event",
+      data: createRiskEvent(severity, source, code, message, meta, now),
+    });
+  }
+}

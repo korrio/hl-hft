@@ -1,0 +1,19 @@
+{
+  "name": "hl-hft",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "infra:up": "docker-compose up -d",
+    "infra:down": "docker-compose down",
+    "infra:reset": "docker-compose down -v && docker-compose up -d",
+    "dev": "bun run --parallel dev:api dev:engine dev:web",
+    "dev:api": "bun --filter @hl-hft/api dev",
+    "dev:engine": "bun --filter @hl-hft/engine dev",
+    "dev:web": "bun --filter @hl-hft/web dev",
+    "replay": "bun --filter @hl-hft/engine replay",
+    "typecheck": "bun --filter '*' typecheck"
+  }
+}

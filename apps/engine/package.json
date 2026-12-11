@@ -1,0 +1,21 @@
+{
+  "name": "@hl-hft/engine",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    "./replay-runner": "./src/replay-runner.ts"
+  },
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "start": "bun src/index.ts",
+    "replay": "bun src/replay.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hl-hft/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.10",
+    "typescript": "^5.8.2"
+  }
+}

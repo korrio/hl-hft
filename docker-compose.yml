@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: hl-hft-postgres
+    environment:
+      POSTGRES_DB: hlhft
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+    ports:
+      - "54322:5432"
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+    volumes:
+      - hlhft_pgdata:/var/lib/postgresql/data
+      - ./infra/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d hlhft"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  electric:
+    image: electricsql/electric:latest
+    container_name: hl-hft-electric
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://postgres:password@postgres:5432/hlhft?sslmode=disable
+      ELECTRIC_INSECURE: "true"
+    ports:
+      - "3001:3000"
+
+volumes:
+  hlhft_pgdata:

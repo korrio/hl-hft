@@ -1,0 +1,24 @@
+{
+  "name": "@hl-hft/api",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "start": "bun src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@elysiajs/cors": "^1.3.3",
+    "@hl-hft/core": "workspace:*",
+    "@hl-hft/engine": "workspace:*",
+    "elysia": "^1.3.1",
+    "postgres": "^3.4.5"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.10",
+    "typescript": "^5.8.2"
+  }
+}
