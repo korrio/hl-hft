@@ -7,7 +7,8 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: password
     ports:
-      - "54322:5432"
+      - "127.0.0.1:54322:5432"
+    restart: unless-stopped
     command:
       - postgres
       - -c
@@ -35,7 +36,8 @@ services:
       DATABASE_URL: postgresql://postgres:password@postgres:5432/hlhft?sslmode=disable
       ELECTRIC_INSECURE: "true"
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
+    restart: unless-stopped
 
 volumes:
   hlhft_pgdata:

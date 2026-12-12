@@ -430,7 +430,10 @@ export const app = new Elysia()
     },
   })
 
-  .listen(PORT);
+  .listen({
+    port: PORT,
+    hostname: process.env.API_HOST || "0.0.0.0",
+  });
 
 export type App = typeof app;
-console.log(`[api] HL-HFT Control Plane running on http://localhost:${PORT}`);
+console.log(`[api] HL-HFT Control Plane running on http://${process.env.API_HOST || "localhost"}:${PORT}`);

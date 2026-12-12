@@ -1,0 +1,23 @@
+[Unit]
+Description=HL-HFT Execution Engine (Binance + Hyperliquid Hot Path)
+After=network-online.target hl-hft-api.service
+Wants=network-online.target hl-hft-api.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/hl-hft/apps/engine
+Environment=NODE_ENV=production
+Environment=ENGINE_HOST=127.0.0.1
+Environment=ENGINE_PORT=4011
+Environment=CONTROL_WS_URL=ws://127.0.0.1:4010/ws/engine
+Environment=HL_NETWORK=mainnet
+Environment=HL_EXECUTION_MODE=paper
+Environment=HL_TRANSPORT=ws
+EnvironmentFile=-/opt/hl-hft/.env
+ExecStart=/root/.bun/bin/bun src/index.ts
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

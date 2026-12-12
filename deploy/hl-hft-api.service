@@ -1,0 +1,21 @@
+[Unit]
+Description=HL-HFT Control Plane API (Elysia + ElectricSQL Proxy)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/hl-hft/apps/api
+Environment=NODE_ENV=production
+Environment=API_HOST=127.0.0.1
+Environment=API_PORT=4010
+Environment=DATABASE_URL=postgres://postgres:password@127.0.0.1:54322/hlhft
+Environment=ELECTRIC_URL=http://127.0.0.1:3001
+EnvironmentFile=-/opt/hl-hft/.env
+ExecStart=/root/.bun/bin/bun src/index.ts
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

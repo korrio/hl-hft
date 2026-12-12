@@ -38,6 +38,7 @@ bridge.start();
 
 // Lightweight standalone health & status endpoint on port 4011
 const server = Bun.serve({
+  hostname: process.env.ENGINE_HOST || "127.0.0.1",
   port: ENGINE_HTTP_PORT,
   fetch(req) {
     const url = new URL(req.url);
