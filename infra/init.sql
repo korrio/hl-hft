@@ -88,10 +88,16 @@ VALUES
     'paper',
     false,
     '{
+      "startingEquityUsd": 10000,
       "maxTotalNotionalUsd": 25000,
       "maxSymbolNotionalUsd": 8000,
       "maxSingleOrderUsd": 2500,
       "maxDailyDrawdownUsd": 500,
+      "dailyLossLimitPct": 3.0,
+      "drawdownLimitPct": 5.0,
+      "atrMinPct": 0.2,
+      "atrMaxPct": 5.0,
+      "btcFilterPenaltyPct": 15.0,
       "maxFeedStaleMs": 3000,
       "priceCollarBps": 80,
       "simulatedLatencyMs": 65,
@@ -138,6 +144,48 @@ VALUES
       "maxPairNotionalUsd": 4500,
       "maxDeltaDriftUsd": 150,
       "rebalanceCooldownMs": 10000
+    }'::jsonb
+  ),
+  (
+    'trend_breakout',
+    '1h Trend Breakout (EMA20/100 + ADX + ATR Trail)',
+    true,
+    'paper',
+    false,
+    '{
+      "symbols": ["HYPE", "BTC", "ETH", "SOL"],
+      "emaFast": 20,
+      "emaSlow": 100,
+      "slopeBars": 10,
+      "adxMin": 20.0,
+      "lookback": 20,
+      "slAtr": 2.0,
+      "trailAtr": 3.0,
+      "cooldownLossBars": 6,
+      "cooldownWinBars": 1,
+      "orderSizeUsd": 1000
+    }'::jsonb
+  ),
+  (
+    'sr_grid',
+    '5m S/R + Stochastic Passive ALO Grid',
+    true,
+    'paper',
+    false,
+    '{
+      "symbols": ["HYPE", "SOL", "ETH", "BTC"],
+      "initialSizeUsd": 300,
+      "maxOrders": 4,
+      "priceDropPct": 1.5,
+      "sizeMultiplier": 1.0,
+      "targetProfitUsd": 1.5,
+      "feeProfitMultiplier": 1.5,
+      "stopLossPct": 3.0,
+      "maxHoldHours": 24,
+      "minConfidence": 60,
+      "useBtcFilter": true,
+      "useAtrBand": true,
+      "cooldownSec": 120
     }'::jsonb
   )
 ON CONFLICT (id) DO NOTHING;

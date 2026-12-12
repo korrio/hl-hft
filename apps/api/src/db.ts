@@ -3,6 +3,8 @@ import {
   DEFAULT_BASIS_CARRY,
   DEFAULT_GLOBAL_RISK,
   DEFAULT_LEAD_LAG,
+  DEFAULT_SR_GRID,
+  DEFAULT_TREND_BREAKOUT,
   type RuntimeConfig,
 } from "@hl-hft/core";
 
@@ -39,6 +41,8 @@ export async function loadRuntimeConfig(): Promise<RuntimeConfig> {
   const gr = byId.get("global_risk");
   const ll = byId.get("lead_lag");
   const bc = byId.get("basis_carry");
+  const tb = byId.get("trend_breakout");
+  const sg = byId.get("sr_grid");
 
   return {
     killSwitch: Boolean(gr?.kill_switch || ll?.kill_switch || bc?.kill_switch),
@@ -56,6 +60,16 @@ export async function loadRuntimeConfig(): Promise<RuntimeConfig> {
     basisCarry: {
       ...DEFAULT_BASIS_CARRY,
       ...(bc?.params ?? {}),
+    },
+    trendBreakoutEnabled: tb ? Boolean(tb.enabled) : true,
+    trendBreakout: {
+      ...DEFAULT_TREND_BREAKOUT,
+      ...(tb?.params ?? {}),
+    },
+    srGridEnabled: sg ? Boolean(sg.enabled) : true,
+    srGrid: {
+      ...DEFAULT_SR_GRID,
+      ...(sg?.params ?? {}),
     },
   };
 }

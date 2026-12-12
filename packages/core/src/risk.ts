@@ -1,5 +1,11 @@
-import { bpsDiff } from "./math";
-import type { OrderRequest, PositionSnapshot, RiskEventRecord, RuntimeConfig } from "./types";
+import { bpsDiff, round } from "./math";
+import type {
+  BtcTrend,
+  OrderRequest,
+  PositionSnapshot,
+  RiskEventRecord,
+  RuntimeConfig,
+} from "./types";
 
 export class RateLimiter {
   private tokens: number;
@@ -42,6 +48,8 @@ export interface RiskCheckContext {
   midPx: number;
   feedAgeMs: number;
   netPnlUsd: number;
+  atrPct?: number | null;
+  btcTrend?: BtcTrend;
   now: number;
 }
 
@@ -52,22 +60,79 @@ export interface RiskDecision {
   triggerKillSwitch?: boolean;
 }
 
+/**
+ * Symmetric BTC 1h trend filter (fixes hype-lite-v2's LONG-only asymmetry):
+ * Penalizes LONG entries when BTC 1h is BEARISH and SHORT entries when BTC 1h is BULLISH.
+ */
+export function btcTrendPenalty(
+  direction: "LONG" | "SHORT",
+  btcTrend: BtcTrend,
+  penaltyPct = 15.0,
+): number {
+  if (direction === "LONG" && btcTrend === "BEARISH") return penaltyPct;
+  if (direction === "SHORT" && btcTrend === "BULLISH") return penaltyPct;
+  return 0;
+}
+
 export class RiskGuard {
   public readonly rateLimiter: RateLimiter;
-  private peakPnlUsd = 0;
+  private peakEquityUsd = 0;
+  private dailyStartEquityUsd = 0;
+  private currentDayKey = "";
+  private dailyStopActive = false;
+  private emergencyStopActive = false;
+  private lastDailyLossPct = 0;
+  private lastDrawdownPct = 0;
 
   constructor(ratePerSec = 18, now = Date.now()) {
     this.rateLimiter = new RateLimiter(ratePerSec, now);
   }
 
   reset(now = Date.now()) {
-    this.peakPnlUsd = 0;
+    this.peakEquityUsd = 0;
+    this.dailyStartEquityUsd = 0;
+    this.currentDayKey = "";
+    this.dailyStopActive = false;
+    this.emergencyStopActive = false;
+    this.lastDailyLossPct = 0;
+    this.lastDrawdownPct = 0;
     this.rateLimiter.setRate(18);
     void now;
   }
 
+  getCircuitStatus() {
+    return {
+      dailyLossPct: round(this.lastDailyLossPct, 3),
+      drawdownPct: round(this.lastDrawdownPct, 3),
+      dailyStopActive: this.dailyStopActive,
+      emergencyStopActive: this.emergencyStopActive,
+    };
+  }
+
+  updateEquityMetrics(startingEquityUsd: number, netPnlUsd: number, now: number) {
+    const equity = Math.max(1, startingEquityUsd + netPnlUsd);
+    const dayKey = new Date(now).toISOString().slice(0, 10);
+
+    if (dayKey !== this.currentDayKey || this.dailyStartEquityUsd <= 0) {
+      this.currentDayKey = dayKey;
+      this.dailyStartEquityUsd = equity;
+      this.dailyStopActive = false;
+    }
+
+    if (equity > this.peakEquityUsd) {
+      this.peakEquityUsd = equity;
+    }
+
+    this.lastDrawdownPct =
+      this.peakEquityUsd > 0 ? Math.max(0, ((this.peakEquityUsd - equity) / this.peakEquityUsd) * 100) : 0;
+    this.lastDailyLossPct =
+      this.dailyStartEquityUsd > 0
+        ? Math.max(0, ((this.dailyStartEquityUsd - equity) / this.dailyStartEquityUsd) * 100)
+        : 0;
+  }
+
   evaluateOrder(order: OrderRequest, ctx: RiskCheckContext): RiskDecision {
-    const { config, positions, midPx, feedAgeMs, netPnlUsd, now } = ctx;
+    const { config, positions, midPx, feedAgeMs, netPnlUsd, atrPct, now } = ctx;
     const gr = config.globalRisk;
 
     if (config.killSwitch) {
@@ -77,21 +142,73 @@ export class RiskGuard {
     if (order.strategy === "lead_lag" && !config.leadLagEnabled) {
       return { ok: false, code: "STRATEGY_DISABLED", reason: "Lead-Lag strategy is paused" };
     }
-
     if (order.strategy === "basis_carry" && !config.basisCarryEnabled) {
       return { ok: false, code: "STRATEGY_DISABLED", reason: "Basis Carry strategy is paused" };
     }
+    if (order.strategy === "trend_breakout" && !config.trendBreakoutEnabled) {
+      return { ok: false, code: "STRATEGY_DISABLED", reason: "Trend Breakout strategy is paused" };
+    }
+    if (order.strategy === "sr_grid" && !config.srGridEnabled) {
+      return { ok: false, code: "STRATEGY_DISABLED", reason: "S/R Grid strategy is paused" };
+    }
 
-    // Track intraday drawdown from peak
-    if (netPnlUsd > this.peakPnlUsd) this.peakPnlUsd = netPnlUsd;
-    const drawdown = this.peakPnlUsd - netPnlUsd;
-    if (drawdown >= gr.maxDailyDrawdownUsd && !order.reduceOnly) {
-      return {
-        ok: false,
-        code: "MAX_DRAWDOWN_BREACH",
-        reason: `Drawdown $${drawdown.toFixed(2)} exceeded limit $${gr.maxDailyDrawdownUsd}`,
-        triggerKillSwitch: true,
-      };
+    // Update equity % drawdown & daily loss circuit breakers
+    this.updateEquityMetrics(gr.startingEquityUsd, netPnlUsd, now);
+
+    if (!order.reduceOnly) {
+      // 1. Peak-to-trough % circuit breaker (default 5%)
+      if (this.emergencyStopActive || this.lastDrawdownPct >= gr.drawdownLimitPct) {
+        this.emergencyStopActive = true;
+        return {
+          ok: false,
+          code: "DRAWDOWN_CIRCUIT_BREAKER",
+          reason: `Peak drawdown ${this.lastDrawdownPct.toFixed(2)}% >= ${gr.drawdownLimitPct}% circuit limit`,
+          triggerKillSwitch: true,
+        };
+      }
+
+      // 2. Daily loss % stop (default 3%)
+      if (this.dailyStopActive || this.lastDailyLossPct >= gr.dailyLossLimitPct) {
+        this.dailyStopActive = true;
+        return {
+          ok: false,
+          code: "DAILY_LOSS_STOP",
+          reason: `Daily loss ${this.lastDailyLossPct.toFixed(2)}% >= ${gr.dailyLossLimitPct}% daily cap`,
+        };
+      }
+
+      // 3. Dollar drawdown breaker
+      const dollarDd = Math.max(0, this.peakEquityUsd - (gr.startingEquityUsd + netPnlUsd));
+      if (dollarDd >= gr.maxDailyDrawdownUsd) {
+        return {
+          ok: false,
+          code: "MAX_DRAWDOWN_BREACH",
+          reason: `Drawdown $${dollarDd.toFixed(2)} exceeded limit $${gr.maxDailyDrawdownUsd}`,
+          triggerKillSwitch: true,
+        };
+      }
+
+      // 4. Optional ATR volatility band guard (protects directional entries against dead chop & spikes)
+      if (
+        typeof atrPct === "number" &&
+        atrPct > 0 &&
+        (order.strategy === "lead_lag" || order.strategy === "sr_grid")
+      ) {
+        if (atrPct > gr.atrMaxPct) {
+          return {
+            ok: false,
+            code: "ATR_TOO_HIGH",
+            reason: `${order.symbol} ATR ${atrPct.toFixed(2)}% > ${gr.atrMaxPct}% cap`,
+          };
+        }
+        if (atrPct < gr.atrMinPct) {
+          return {
+            ok: false,
+            code: "ATR_TOO_LOW",
+            reason: `${order.symbol} ATR ${atrPct.toFixed(2)}% < ${gr.atrMinPct}% dead-chop floor`,
+          };
+        }
+      }
     }
 
     // Stale feed protection
@@ -127,7 +244,6 @@ export class RiskGuard {
         };
       }
 
-      // Compute post-trade symbol notional and total gross notional
       let totalGross = 0;
       let symbolGross = 0;
       const targetKey = `${order.strategy}:${order.symbol}:${order.leg}`;

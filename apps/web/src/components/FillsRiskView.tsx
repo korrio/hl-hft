@@ -179,8 +179,24 @@ export function FillsRiskView() {
                       {new Date(f.created_at).toLocaleTimeString()}
                     </td>
                     <td>
-                      <span className={`pill ${f.strategy === "lead_lag" ? "cyan" : "green"}`}>
-                        {f.strategy === "lead_lag" ? "LEAD-LAG" : "BASIS"}
+                      <span
+                        className={`pill ${
+                          f.strategy === "lead_lag"
+                            ? "cyan"
+                            : f.strategy === "basis_carry"
+                              ? "green"
+                              : f.strategy === "trend_breakout"
+                                ? "amber"
+                                : ""
+                        }`}
+                      >
+                        {f.strategy === "lead_lag"
+                          ? "LEAD-LAG"
+                          : f.strategy === "basis_carry"
+                            ? "BASIS"
+                            : f.strategy === "trend_breakout"
+                              ? "TREND"
+                              : "SR-GRID"}
                       </span>
                     </td>
                     <td>

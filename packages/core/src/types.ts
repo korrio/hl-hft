@@ -1,5 +1,16 @@
-export type StrategyId = "lead_lag" | "basis_carry";
+export type StrategyId = "lead_lag" | "basis_carry" | "trend_breakout" | "sr_grid";
 export type ConfigId = StrategyId | "global_risk";
+export type BtcTrend = "BULLISH" | "BEARISH" | "NEUTRAL";
+
+export interface Candle {
+  openTime: number;
+  closeTime: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
 export type ExecutionMode = "paper" | "live";
 export type Venue = "binance_futures" | "hyperliquid_perp" | "hyperliquid_spot";
 export type LegType = "perp" | "spot";
@@ -64,10 +75,16 @@ export type RecordedEvent =
   | { kind: "funding"; data: FundingCtx };
 
 export interface GlobalRiskParams {
+  startingEquityUsd: number;
   maxTotalNotionalUsd: number;
   maxSymbolNotionalUsd: number;
   maxSingleOrderUsd: number;
   maxDailyDrawdownUsd: number;
+  dailyLossLimitPct: number;
+  drawdownLimitPct: number;
+  atrMinPct: number;
+  atrMaxPct: number;
+  btcFilterPenaltyPct: number;
   maxFeedStaleMs: number;
   priceCollarBps: number;
   simulatedLatencyMs: number;
@@ -75,6 +92,36 @@ export interface GlobalRiskParams {
   takerFeeBps: number;
   spotTakerFeeBps: number;
   rateLimitPerSec: number;
+}
+
+export interface TrendBreakoutParams {
+  symbols: string[];
+  emaFast: number;
+  emaSlow: number;
+  slopeBars: number;
+  adxMin: number;
+  lookback: number;
+  slAtr: number;
+  trailAtr: number;
+  cooldownLossBars: number;
+  cooldownWinBars: number;
+  orderSizeUsd: number;
+}
+
+export interface SRGridParams {
+  symbols: string[];
+  initialSizeUsd: number;
+  maxOrders: number;
+  priceDropPct: number;
+  sizeMultiplier: number; // 1.0 = flat grid (safe), 1.3-2.0 = Martingale
+  targetProfitUsd: number;
+  feeProfitMultiplier: number; // Dynamic TP >= feeProfitMultiplier * cumulative fees
+  stopLossPct: number;
+  maxHoldHours: number;
+  minConfidence: number;
+  useBtcFilter: boolean;
+  useAtrBand: boolean;
+  cooldownSec: number;
 }
 
 export interface LeadLagParams {
@@ -122,13 +169,23 @@ export interface RuntimeConfig {
   leadLag: LeadLagParams;
   basisCarryEnabled: boolean;
   basisCarry: BasisParams;
+  trendBreakoutEnabled: boolean;
+  trendBreakout: TrendBreakoutParams;
+  srGridEnabled: boolean;
+  srGrid: SRGridParams;
 }
 
 export const DEFAULT_GLOBAL_RISK: GlobalRiskParams = {
+  startingEquityUsd: 10000,
   maxTotalNotionalUsd: 25000,
   maxSymbolNotionalUsd: 8000,
   maxSingleOrderUsd: 2500,
   maxDailyDrawdownUsd: 500,
+  dailyLossLimitPct: 3.0,
+  drawdownLimitPct: 5.0,
+  atrMinPct: 0.2,
+  atrMaxPct: 5.0,
+  btcFilterPenaltyPct: 15.0,
   maxFeedStaleMs: 3000,
   priceCollarBps: 80,
   simulatedLatencyMs: 65,
@@ -136,6 +193,36 @@ export const DEFAULT_GLOBAL_RISK: GlobalRiskParams = {
   takerFeeBps: 4.5,
   spotTakerFeeBps: 3.5,
   rateLimitPerSec: 18,
+};
+
+export const DEFAULT_TREND_BREAKOUT: TrendBreakoutParams = {
+  symbols: ["HYPE", "BTC", "ETH", "SOL"],
+  emaFast: 20,
+  emaSlow: 100,
+  slopeBars: 10,
+  adxMin: 20.0,
+  lookback: 20,
+  slAtr: 2.0,
+  trailAtr: 3.0,
+  cooldownLossBars: 6,
+  cooldownWinBars: 1,
+  orderSizeUsd: 1000,
+};
+
+export const DEFAULT_SR_GRID: SRGridParams = {
+  symbols: ["HYPE", "SOL", "ETH", "BTC"],
+  initialSizeUsd: 300,
+  maxOrders: 4,
+  priceDropPct: 1.5,
+  sizeMultiplier: 1.0, // Safe flat grid by default; tunable to 1.3x-1.8x Martingale
+  targetProfitUsd: 1.5,
+  feeProfitMultiplier: 1.5,
+  stopLossPct: 3.0,
+  maxHoldHours: 24,
+  minConfidence: 60,
+  useBtcFilter: true,
+  useAtrBand: true,
+  cooldownSec: 120,
 };
 
 export const DEFAULT_LEAD_LAG: LeadLagParams = {
@@ -173,6 +260,10 @@ export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = {
   leadLag: DEFAULT_LEAD_LAG,
   basisCarryEnabled: true,
   basisCarry: DEFAULT_BASIS_CARRY,
+  trendBreakoutEnabled: true,
+  trendBreakout: DEFAULT_TREND_BREAKOUT,
+  srGridEnabled: true,
+  srGrid: DEFAULT_SR_GRID,
 };
 
 export interface OrderRequest {
@@ -304,6 +395,67 @@ export interface LiveAdapterStatus {
   assetCatalogSize: number;
 }
 
+export interface RegimeTelemetry {
+  btcTrend: BtcTrend;
+  btcEma20: number;
+  btcEma50: number;
+  dailyLossPct: number;
+  drawdownPct: number;
+  dailyStopActive: boolean;
+  emergencyStopActive: boolean;
+  atr5mPctBySymbol: Record<string, number>;
+}
+
+export interface TrendBreakoutSymbolView {
+  symbol: string;
+  barsLoaded: number;
+  close: number;
+  emaFast: number;
+  emaSlow: number;
+  slopeDir: "UP" | "DOWN" | "FLAT";
+  adx: number;
+  atr: number;
+  priorHigh: number;
+  priorLow: number;
+  signal: "LONG" | "SHORT" | "WAIT";
+  reason: string;
+  activeSide: "LONG" | "SHORT" | null;
+  entryPx: number | null;
+  trailingStopPx: number | null;
+  extremePx: number | null;
+}
+
+export interface SRGridLevelView {
+  level: number;
+  price: number;
+  size: number;
+  filled: boolean;
+}
+
+export interface SRGridSymbolView {
+  symbol: string;
+  barsLoaded: number;
+  mid: number;
+  atrPct: number;
+  stepScale: number;
+  stoK: number;
+  stoD: number;
+  nearestSupport: number | null;
+  nearestResistance: number | null;
+  srSignal: string;
+  confidence: number;
+  signal: "LONG" | "SHORT" | "WAIT";
+  reason: string;
+  activeSide: "LONG" | "SHORT" | null;
+  ordersFilled: number;
+  maxOrders: number;
+  avgEntry: number | null;
+  tpPrice: number | null;
+  slPrice: number | null;
+  cycleFeesUsd: number;
+  ladder: SRGridLevelView[];
+}
+
 export interface EngineTelemetry {
   ts: number;
   mode: ExecutionMode;
@@ -337,8 +489,11 @@ export interface EngineTelemetry {
     rateLimitRemaining: number;
   };
   live: LiveAdapterStatus;
+  regime: RegimeTelemetry;
   leadLag: LeadLagSymbolView[];
   basis: FundingSnapshot[];
+  trendBreakout: TrendBreakoutSymbolView[];
+  srGrid: SRGridSymbolView[];
 }
 
 export type EngineToApiMessage =

@@ -3,12 +3,14 @@ import {
   PAIR_BY_SYMBOL,
   PAIR_CATALOG,
   type BboTick,
+  type Candle,
   type FundingCtx,
 } from "@hl-hft/core";
 
 export interface HyperliquidFeedCallbacks {
   onBbo: (tick: BboTick) => void;
   onFunding: (ctx: FundingCtx) => void;
+  onCandles?: (symbol: string, interval: "5m" | "1h", closedCandles: Candle[]) => void;
   onStatus: (connected: boolean) => void;
 }
 
@@ -17,6 +19,7 @@ export class HyperliquidFeed {
   private closed = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private candleTimer: ReturnType<typeof setInterval> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private backoffMs = 1000;
   private readonly wsUrl: string;
@@ -37,13 +40,16 @@ export class HyperliquidFeed {
     this.closed = false;
     this.connect();
     void this.pollFundingAndSpot();
+    void this.pollCandles();
     this.pollTimer = setInterval(() => void this.pollFundingAndSpot(), 15_000);
+    this.candleTimer = setInterval(() => void this.pollCandles(), 60_000);
   }
 
   stop() {
     this.closed = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.candleTimer) clearInterval(this.candleTimer);
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.ws?.close();
     this.ws = null;
@@ -211,5 +217,63 @@ export class HyperliquidFeed {
     } catch (err) {
       console.warn("[feed:hyperliquid] funding poll error:", err instanceof Error ? err.message : err);
     }
+  }
+
+  private async pollCandles() {
+    if (!this.cb.onCandles) return;
+    const now = Date.now();
+    const symbols = ["BTC", "ETH", "SOL", "HYPE"];
+
+    const fetchSeries = async (coin: string, interval: "5m" | "1h", lookbackMs: number) => {
+      try {
+        const res = await fetch(this.infoUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            type: "candleSnapshot",
+            req: { coin, interval, startTime: now - lookbackMs, endTime: now },
+          }),
+        });
+        if (!res.ok) return;
+        const raw = (await res.json()) as Array<{
+          t: number;
+          T: number;
+          o: string;
+          h: string;
+          l: string;
+          c: string;
+          v: string;
+        }>;
+        if (!Array.isArray(raw)) return;
+        // Closed candles only (zero lookahead / repainting)
+        const closed: Candle[] = raw
+          .filter((x) => x.T <= now)
+          .map((x) => ({
+            openTime: Number(x.t),
+            closeTime: Number(x.T),
+            open: Number(x.o),
+            high: Number(x.h),
+            low: Number(x.l),
+            close: Number(x.c),
+            volume: Number(x.v),
+          }))
+          .sort((a, b) => a.openTime - b.openTime);
+
+        if (closed.length > 0) {
+          this.cb.onCandles?.(coin, interval, closed);
+        }
+      } catch {
+        // ignore transient candle poll errors
+      }
+    };
+
+    // Fetch BTC 1h first so BTC trend regime is always populated before 5m strategies evaluate
+    await fetchSeries("BTC", "1h", 250 * 3_600_000);
+    await Promise.all([
+      ...symbols
+        .filter((coin) => coin !== "BTC")
+        .map((coin) => fetchSeries(coin, "1h", 250 * 3_600_000)),
+      ...symbols.map((coin) => fetchSeries(coin, "5m", 100 * 300_000)),
+    ]);
   }
 }

@@ -4,9 +4,15 @@ import {
   LeadLagStrategy,
   RiskGuard,
   RollingQuantiles,
+  SRGridStrategy,
   SimBroker,
+  TrendBreakoutStrategy,
+  calcAtrPct,
+  classifyBtcTrend,
   createRiskEvent,
   type BboTick,
+  type BtcTrend,
+  type Candle,
   type EngineTelemetry,
   type EngineToApiMessage,
   type FundingCtx,
@@ -21,7 +27,13 @@ export class HftEngine {
   private config: RuntimeConfig = structuredClone(DEFAULT_RUNTIME_CONFIG);
   private readonly leadLag = new LeadLagStrategy();
   private readonly basis = new BasisCarryStrategy();
+  private readonly trendBreakout = new TrendBreakoutStrategy();
+  private readonly srGrid = new SRGridStrategy();
   private readonly risk = new RiskGuard(DEFAULT_RUNTIME_CONFIG.globalRisk.rateLimitPerSec);
+  private btcTrend: BtcTrend = "NEUTRAL";
+  private btcEma20 = 0;
+  private btcEma50 = 0;
+  private atr5mPctBySymbol: Record<string, number> = {};
   private readonly broker: SimBroker;
   private readonly recorder = new TickRecorder();
   private readonly liveAdapter: HyperliquidLiveAdapter;
@@ -104,6 +116,7 @@ export class HftEngine {
       {
         onBbo: (tick) => this.handleBbo(tick),
         onFunding: (ctx) => this.handleFunding(ctx),
+        onCandles: (symbol, interval, closed) => this.handleCandles(symbol, interval, closed),
         onStatus: (connected) => {
           this.hlConnected = connected;
           this.emitRisk(
@@ -227,6 +240,8 @@ export class HftEngine {
     this.broker.reset();
     this.leadLag.reset();
     this.basis.reset();
+    this.trendBreakout.reset();
+    this.srGrid.reset();
     this.risk.reset();
     this.execLatency.reset();
     this.emit({ type: "positions", data: [] });
@@ -261,13 +276,59 @@ export class HftEngine {
         rateLimitRemaining: this.risk.rateLimiter.remaining(now),
       },
       live: this.liveAdapter.getStatus(),
+      regime: {
+        btcTrend: this.btcTrend,
+        btcEma20: this.btcEma20,
+        btcEma50: this.btcEma50,
+        ...this.risk.getCircuitStatus(),
+        atr5mPctBySymbol: { ...this.atr5mPctBySymbol },
+      },
       leadLag: this.leadLag.getViews(this.config.leadLag.symbols, this.broker.positions, now),
       basis: this.basis.getSnapshots(
         this.config.globalRisk.takerFeeBps,
         this.config.globalRisk.spotTakerFeeBps,
         this.config.basisCarry,
       ),
+      trendBreakout: this.trendBreakout.getViews(this.config.trendBreakout.symbols),
+      srGrid: this.srGrid.getViews(this.config.srGrid.symbols, this.config.srGrid.maxOrders),
     };
+  }
+
+  private handleCandles(symbol: string, interval: "5m" | "1h", closed: Candle[]) {
+    const now = Date.now();
+    if (interval === "1h") {
+      if (symbol === "BTC") {
+        const res = classifyBtcTrend(closed);
+        this.btcTrend = res.trend;
+        this.btcEma20 = res.ema20;
+        this.btcEma50 = res.ema50;
+      }
+      const orders = this.trendBreakout.onClosedCandles(
+        symbol,
+        closed,
+        this.config.trendBreakout,
+        !this.config.killSwitch && this.config.trendBreakoutEnabled,
+        now,
+      );
+      if (orders.length > 0) this.submitOrdersWithRisk(orders, now);
+    } else if (interval === "5m") {
+      const atrPct = calcAtrPct(closed, 14);
+      if (atrPct > 0) this.atr5mPctBySymbol[symbol] = atrPct;
+
+      const orders = this.srGrid.onClosed5mCandles(
+        symbol,
+        closed,
+        this.config.srGrid,
+        this.btcTrend,
+        this.config.globalRisk.atrMinPct,
+        this.config.globalRisk.atrMaxPct,
+        this.config.globalRisk.btcFilterPenaltyPct,
+        this.config.globalRisk.makerFeeBps,
+        !this.config.killSwitch && this.config.srGridEnabled,
+        now,
+      );
+      if (orders.length > 0) this.submitOrdersWithRisk(orders, now);
+    }
   }
 
   private handleBbo(tick: BboTick) {
@@ -299,6 +360,17 @@ export class HftEngine {
     for (const order of orders) {
       this.submitWithRisk(order, tick.recvTs);
     }
+
+    // Live tick exits & DCA fills for TrendBreakout and SRGrid
+    const tbExits = this.trendBreakout.onLiveTick(tick, this.config.trendBreakout);
+    if (tbExits.length > 0) this.submitOrdersWithRisk(tbExits, tick.recvTs);
+
+    const gridOrders = this.srGrid.onLiveTick(
+      tick,
+      this.config.srGrid,
+      this.config.globalRisk.makerFeeBps,
+    );
+    if (gridOrders.length > 0) this.submitOrdersWithRisk(gridOrders, tick.recvTs);
   }
 
   private handleFunding(ctx: FundingCtx) {
@@ -337,6 +409,8 @@ export class HftEngine {
         midPx,
         feedAgeMs,
         netPnlUsd: this.broker.getNetPnlUsd(),
+        atrPct: this.atr5mPctBySymbol[order.symbol] ?? null,
+        btcTrend: this.btcTrend,
         now,
       });
 
