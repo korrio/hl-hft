@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { HeaderBar } from "./components/HeaderBar";
+import { ActivePositionsStrip } from "./components/ActivePositionsStrip";
 import { LeadLagView } from "./components/LeadLagView";
 import { BasisCarryView } from "./components/BasisCarryView";
 import { FillsRiskView } from "./components/FillsRiskView";
@@ -44,6 +45,8 @@ function Shell() {
             <span className="pill red">HALTED</span>
           </div>
         )}
+
+        <ActivePositionsStrip onSelectTab={setTab} />
 
         {tab === "lead_lag" && <LeadLagView />}
         {tab === "basis_carry" && <BasisCarryView />}
